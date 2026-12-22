@@ -17,6 +17,12 @@ def reserved(conn, pid):
 def free_stock(conn, pid):
     return float(on_hand(conn, pid)) - float(reserved(conn, pid))
 
+def stock_summary(conn, pid):
+    """Return (total_on_hand, blocked_reserved, free_stock) for a product."""
+    tot = float(on_hand(conn, pid))
+    blk = float(reserved(conn, pid))
+    return tot, blk, max(tot - blk, 0.0)
+
 
 @login_required
 def scan(code):

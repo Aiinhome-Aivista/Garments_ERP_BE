@@ -17,7 +17,7 @@ GST_REGISTRATION_TYPES = ["Registered Dealer", "Unregistered Dealer", "Composite
 TXN_KINDS = ["Sales order", "Challan", "Sales", "Purchase Order", "GRN", "Purchase", "Sales Return",
              "Purchase Return", "JOB Card generation", "Production Plan", "Production Order",
              "Material Issue", "Material Recd", "Receipt", "Payment", "Journal", "stock journal",
-             "Requisition"]
+             "Requisition", "General Material Issue", "General Material Receipt"]
 
 CUSTOMER_ONLY = {"ledger_type": ["Customer"]}
 
@@ -48,7 +48,8 @@ MASTERS = {
         fields=[T("name", "Branch Name", required=True, list=True),
                 T("address", "Address"), T("gstin", "GSTIN", list=True), T("state", "State", list=True),
                 T("pincode", "Pincode"), T("contact_person", "Contact Person"),
-                T("mobile", "Mobile", list=True), T("email", "Email ID")]),
+                T("mobile", "Mobile", list=True), T("email", "Email ID"),
+                dict(name="default_party_id", label="Default Company Party", type="ref", ref="ledger", list=True)]),
     "godown": dict(
         table="m_godown", label="Godowns / Storage", group="Basics", icon="rack", hierarchical=True,
         fields=[T("name", "Name", required=True, list=True),

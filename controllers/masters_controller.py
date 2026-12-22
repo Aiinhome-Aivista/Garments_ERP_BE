@@ -334,7 +334,7 @@ def _ean13(base12):
     s = sum(int(d) * (3 if i % 2 else 1) for i, d in enumerate(base12))
     return base12 + str((10 - s % 10) % 10)
 
-def _product_before(conn, data, payload, rid):
+def _product_before(conn, data, payload, rid, *, sampling_design_no=None):
     ptype = data.get("product_type") or payload.get("product_type") or "Finished"
     name = (data.get("name") or "").strip()
 
@@ -348,7 +348,8 @@ def _product_before(conn, data, payload, rid):
         if not v:
             raise ApiError(f"{a['label']} is required for this category", field="attr_values")
         clean[str(a["attr_no"])] = v
-        attr_parts.append(v)
+        if v != sampling_design_no or v not in attr_parts:
+            attr_parts.append(v)
     data["attr_values"] = json.dumps(clean)
 
     if attr_parts:

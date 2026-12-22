@@ -56,7 +56,7 @@ def handle_exception(error):
     traceback.print_exc()
     return jsonify({"error": str(error)}), 500
 
-from controllers import auth_controller, dashboard_controller, integrations_controller, masters_controller, planning_controller, pricing_controller, stock_controller, vouchers_controller
+from controllers import auth_controller, dashboard_controller, integrations_controller, masters_controller, planning_controller, pricing_controller, sampling_controller, stock_controller, vouchers_controller
 
 @app.route("/")
 def home():
@@ -187,6 +187,58 @@ def masters_delete_(key, rid):
 def planning_open_orders():
     return planning_controller.open_orders()
 
+@app.route('/api/planning/lots', methods=['GET'])
+def planning_lots():
+    return planning_controller.lots_list()
+
+@app.route('/api/planning/lots/reports', methods=['GET'])
+def planning_lot_reports():
+    return planning_controller.lot_reports()
+
+@app.route('/api/planning/lots/<int:lot_id>', methods=['GET'])
+def planning_lot_detail(lot_id):
+    return planning_controller.lot_detail(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/split', methods=['POST'])
+def planning_lot_split(lot_id):
+    return planning_controller.lot_split(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/processes', methods=['POST'])
+def planning_lot_processes_init(lot_id):
+    return planning_controller.lot_processes_init(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/processes/<int:pid>', methods=['PUT'])
+def planning_lot_process_update(lot_id, pid):
+    return planning_controller.lot_process_update(lot_id=lot_id, pid=pid)
+
+@app.route('/api/planning/lots/<int:lot_id>/qc', methods=['POST'])
+def planning_lot_qc_create(lot_id):
+    return planning_controller.lot_qc_create(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/materials', methods=['GET'])
+def planning_lot_materials(lot_id):
+    return planning_controller.lot_materials(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/consume', methods=['POST'])
+def planning_lot_consume(lot_id):
+    return planning_controller.lot_consume(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/return', methods=['POST'])
+def planning_lot_return(lot_id):
+    return planning_controller.lot_return(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/return/<int:rid>', methods=['DELETE'])
+def planning_lot_return_reverse(lot_id, rid):
+    return planning_controller.lot_return_reverse(lot_id=lot_id, rid=rid)
+
+@app.route('/api/planning/lots/<int:lot_id>/production-loss', methods=['POST'])
+def planning_lot_production_loss(lot_id):
+    return planning_controller.lot_production_loss(lot_id=lot_id)
+
+@app.route('/api/planning/lots/<int:lot_id>/cancel', methods=['POST'])
+def planning_lot_cancel(lot_id):
+    return planning_controller.lot_cancel(lot_id=lot_id)
+
 @app.route('/api/planning/analyze', methods=['POST'])
 def planning_analyze_():
     return planning_controller.analyze_()
@@ -207,9 +259,53 @@ def planning_plan_get(pid):
 def planning_plan_cancel(pid):
     return planning_controller.plan_cancel(pid=pid)
 
+@app.route('/api/planning/<int:pid>/execute', methods=['POST'])
+def planning_plan_execute(pid):
+    return planning_controller.plan_execute(pid=pid)
+
 @app.route('/api/planning/<int:pid>/complete', methods=['POST'])
 def planning_plan_complete(pid):
     return planning_controller.plan_complete(pid=pid)
+
+@app.route('/api/sampling', methods=['GET'])
+def sampling_list():
+    return sampling_controller.list_()
+
+@app.route('/api/sampling', methods=['POST'])
+def sampling_create():
+    return sampling_controller.create()
+
+@app.route('/api/sampling/<int:sid>', methods=['GET'])
+def sampling_get(sid):
+    return sampling_controller.get_(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/issue', methods=['POST'])
+def sampling_issue(sid):
+    return sampling_controller.issue_materials(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/consume', methods=['POST'])
+def sampling_consume(sid):
+    return sampling_controller.record_consumption(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/return', methods=['POST'])
+def sampling_return(sid):
+    return sampling_controller.return_materials(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/complete', methods=['POST'])
+def sampling_complete(sid):
+    return sampling_controller.receive_and_complete(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/approve', methods=['POST'])
+def sampling_approve(sid):
+    return sampling_controller.approve_sample(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/design-no', methods=['POST'])
+def sampling_assign_design_no(sid):
+    return sampling_controller.assign_design_no(sid=sid)
+
+@app.route('/api/sampling/<int:sid>/create-product', methods=['POST'])
+def sampling_create_product(sid):
+    return sampling_controller.create_finished_product(sid=sid)
 
 @app.route('/api/requisitions', methods=['GET'])
 def planning_req_list():
@@ -392,7 +488,7 @@ register_cli(app)
 if __name__ == "__main__":
     app.run(
         host="0.0.0.0",
-        port=5007,
-        # port=8000,
+        # port=5007,
+        port=8000,
         debug=True
     )
