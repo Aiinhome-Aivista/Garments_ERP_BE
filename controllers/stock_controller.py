@@ -98,7 +98,7 @@ def report():
             rows = db.all_(conn, f"SELECT s.barcode,p.id product_id,p.item_name,g.name godown,s.bin_no,SUM(s.qty) balance,u.name uom,MIN(s.txn_date) since "
                                  f"FROM stock_ledger s JOIN m_product p ON p.id=s.product_id JOIN m_godown g ON g.id=s.godown_id "
                                  f"JOIN m_uom u ON u.id=p.uom_id WHERE {where_str} "
-                                 f"GROUP BY s.barcode,p.id,p.item_name,g.name,s.bin_no,u.name HAVING SUM(s.qty)<>0 ORDER BY p.item_name,since LIMIT 1000", **p)
+                                 f"GROUP BY s.barcode,p.id,p.item_name,g.name,s.bin_no,u.name HAVING SUM(s.qty)<>0 ORDER BY p.created_at DESC, p.id DESC, since LIMIT 1000", **p)
             for r in rows:
                 alts = db.all_(conn, "SELECT pu.uom_id, u.name, pu.conversion_factor FROM m_product_uom pu JOIN m_uom u ON u.id=pu.uom_id WHERE pu.product_id=:pid ORDER BY pu.conversion_factor DESC", pid=r["product_id"])
                 r["alternate_uoms"] = alts
@@ -113,7 +113,7 @@ def report():
                                  f"COALESCE((SELECT SUM(qty) FROM stock_ledger WHERE product_id=p.id),0) on_hand,"
                                  f"COALESCE((SELECT SUM(qty) FROM stock_reservation WHERE product_id=p.id AND active=1),0) reserved "
                                  f"FROM m_product p JOIN m_uom u ON u.id=p.uom_id JOIN m_product_category c ON c.id=p.category_id "
-                                 f"WHERE p.active=1 AND {where_str} ORDER BY p.item_name LIMIT 1000", **p)
+                                 f"WHERE p.active=1 AND {where_str} ORDER BY p.created_at DESC, p.id DESC LIMIT 1000", **p)
             for r in rows:
                 r["free"] = float(r["on_hand"]) - float(r["reserved"])
                 alts = db.all_(conn, "SELECT pu.uom_id, u.name, pu.conversion_factor FROM m_product_uom pu JOIN m_uom u ON u.id=pu.uom_id WHERE pu.product_id=:pid ORDER BY pu.conversion_factor DESC", pid=r["product_id"])
@@ -217,7 +217,7 @@ def batch_report():
             WHERE {where_str}
             GROUP BY p.id, p.item_name, c.name, u.name, s.batch_no, s.godown_id, g.name, p.min_stock
             {having_str}
-            ORDER BY p.item_name, s.batch_no, g.name
+            ORDER BY p.created_at DESC, p.id DESC, s.batch_no, g.name
         """
         rows = db.all_(conn, sql, **params)
         for r in rows:

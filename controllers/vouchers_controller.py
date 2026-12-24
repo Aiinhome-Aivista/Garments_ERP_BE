@@ -372,7 +372,7 @@ SELECT * FROM (
                            WHERE x.req_item_id=ri.id AND xh.approval_status<>'Rejected' AND xh.id<>:excl),0), 3) AS pending_qty
  FROM requisition_item ri JOIN requisition r ON r.id=ri.requisition_id JOIN m_product p ON p.id=ri.product_id
  JOIN m_uom u ON u.id=p.uom_id LEFT JOIN m_godown g ON g.id=ri.godown_id WHERE r.status='Open'
-) t WHERE pending_qty>0 ORDER BY src_date, src_header_id
+) t WHERE pending_qty>0 ORDER BY src_date DESC, src_header_id DESC, req_item_id ASC
 """
 
 def pending_lines(conn, doc, party_id=None, exclude=0):

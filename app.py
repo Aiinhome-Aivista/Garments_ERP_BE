@@ -143,6 +143,10 @@ def masters_list_(key):
 def masters_next_no(key):
     return masters_controller.next_no(key=key)
 
+@app.route('/api/masters/<key>/filter-values', methods=['GET'])
+def masters_filter_values(key):
+    return masters_controller.filter_values(key=key)
+
 @app.route('/api/lookup/<key>', methods=['GET'])
 def masters_lookup(key):
     return masters_controller.lookup(key=key)

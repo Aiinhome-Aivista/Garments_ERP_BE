@@ -83,10 +83,14 @@ def _filters(m, key):
                         or_conds.append(f"t.`{col}` LIKE :{pk}")
                         p[pk] = f"%{val}%"
                     elif field and field["type"] == "ref":
-                        from app.registry import MASTERS
-                        ref = MASTERS[field["ref"]]
-                        or_conds.append(f"t.`{col}` IN (SELECT id FROM `{ref['table']}` WHERE `{get_label_col(field['ref'])}` LIKE :{pk})")
-                        p[pk] = f"%{val}%"
+                        if val.isdigit():
+                            or_conds.append(f"t.`{col}` = :{pk}")
+                            p[pk] = int(val)
+                        else:
+                            from app.registry import MASTERS
+                            ref = MASTERS[field["ref"]]
+                            or_conds.append(f"t.`{col}` IN (SELECT id FROM `{ref['table']}` WHERE `{get_label_col(field['ref'])}` LIKE :{pk})")
+                            p[pk] = f"%{val}%"
                     else:
                         or_conds.append(f"t.`{col}` LIKE :{pk}")
                         p[pk] = f"%{val}%"
@@ -138,6 +142,8 @@ def _query(key, limit=None, offset=0, lookup=False):
         total = db.scalar(c, f"SELECT COUNT(*) FROM `{m['table']}` t{wsql}", **p)
         if key == "generic_type":
             order = "CASE t.name WHEN 'Size' THEN 1 WHEN 'Parts' THEN 2 WHEN 'Colour' THEN 3 WHEN 'Pattern' THEN 4 WHEN 'Sleeves' THEN 5 WHEN 'Collection' THEN 6 ELSE 99 END, t.name"
+        elif key == "product":
+            order = "t.created_at DESC, t.id DESC"
         else:
             order = f"t.`{label_col(key)}`" if not m.get("hierarchical") else "t.id"
         lim = f" LIMIT {int(limit)} OFFSET {int(offset)}" if limit and not m.get("hierarchical") else ""
@@ -154,6 +160,79 @@ def _query(key, limit=None, offset=0, lookup=False):
             if limit:
                 rows = rows[int(offset):int(offset)+int(limit)]
     return [_post(m, r) for r in rows], total
+
+
+@require(lambda kw: kw["key"], "view")
+def filter_values(key):
+    """Return all distinct values (and labels for ref/bool columns) for a column filter."""
+    m = _m(key)
+    col = (request.args.get("col") or "").strip()
+    ok = field_names(key) | ({"parent_id"} if m.get("hierarchical") else set())
+    if col not in ok and col != label_col(key):
+        raise ApiError(f"Invalid filter column: {col}", status=400)
+
+    where, p = [], {}
+    act = request.args.get("active", "1")
+    if act in ("0", "1"):
+        where.append("t.active=:act")
+        p["act"] = int(act)
+
+    q = (request.args.get("q") or "").strip()
+    if q and not m.get("hierarchical"):
+        or_parts = []
+        cols_text = [label_col(key)] + [f["name"] for f in m["fields"] if f.get("list") and f["type"] == "text" and f["name"] != label_col(key)]
+        for c in cols_text:
+            or_parts.append(f"t.`{c}` LIKE :q")
+        for f in m["fields"]:
+            if f.get("list") and f["type"] == "ref":
+                from app.registry import MASTERS, label_col as get_label_col
+                ref = MASTERS[f["ref"]]
+                or_parts.append(f"t.`{f['name']}` IN (SELECT id FROM `{ref['table']}` WHERE `{get_label_col(f['ref'])}` LIKE :q)")
+        if or_parts:
+            where.append("(" + " OR ".join(or_parts) + ")")
+            p["q"] = f"%{q}%"
+
+    wsql = (" WHERE " + " AND ".join(where)) if where else ""
+    field = next((f for f in m.get("fields", []) if f["name"] == col), None)
+
+    with db.tx() as c:
+        if field and field["type"] == "ref":
+            from app.registry import MASTERS, label_col as get_label_col
+            ref = MASTERS[field["ref"]]
+            rlbl = get_label_col(field["ref"])
+            rows = db.all_(
+                c,
+                f"SELECT DISTINCT t.`{col}` AS value, r.`{rlbl}` AS label "
+                f"FROM `{m['table']}` t "
+                f"LEFT JOIN `{ref['table']}` r ON r.id = t.`{col}`"
+                f"{wsql} ORDER BY label",
+                **p,
+            )
+            out = [
+                {"value": str(r["value"]), "label": str(r["label"] if r["label"] is not None else r["value"])}
+                for r in rows
+                if r["value"] is not None and str(r["value"]) != ""
+            ]
+        else:
+            rows = db.all_(
+                c,
+                f"SELECT DISTINCT t.`{col}` AS value FROM `{m['table']}` t{wsql} ORDER BY value",
+                **p,
+            )
+            if field and field["type"] == "bool":
+                out = [
+                    {"value": str(r["value"]), "label": "Yes" if r["value"] else "No"}
+                    for r in rows
+                    if r["value"] is not None and str(r["value"]) != ""
+                ]
+            else:
+                out = [
+                    {"value": str(r["value"]), "label": str(r["value"])}
+                    for r in rows
+                    if r["value"] is not None and str(r["value"]) != ""
+                ]
+
+    return jsonify({"values": out})
 
 
 @require(lambda kw: kw["key"], "view")
@@ -352,10 +431,12 @@ def _product_before(conn, data, payload, rid, *, sampling_design_no=None):
             attr_parts.append(v)
     data["attr_values"] = json.dumps(clean)
 
-    if attr_parts:
-        parts = attr_parts
-    else:
-        parts = []
+    group_id = data.get("group_id")
+    group_name = ""
+    if group_id:
+        group_name = (db.scalar(conn, "SELECT name FROM m_product_group WHERE id=:g", g=int(group_id)) or "").strip()
+
+    parts = [part for part in (group_name, *attr_parts) if part]
 
     if parts:
         data["item_name"] = "-".join(parts)
