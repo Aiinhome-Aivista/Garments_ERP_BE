@@ -123,12 +123,54 @@ def report():
     return jsonify(rows)
 
 
+def _stock_breakdown(conn, pid, plan_id=None):
+    """Return (total_on_hand, effective_reserved, effective_free) for a product."""
+    tot = float(on_hand(conn, pid))
+    blk = float(reserved(conn, pid))
+    if plan_id:
+        own = float(db.scalar(conn, "SELECT COALESCE(SUM(qty),0) FROM stock_reservation WHERE product_id=:p AND plan_id=:pl AND active=1", p=pid, pl=plan_id) or 0)
+        blk = max(blk - own, 0.0)
+    return tot, blk, max(tot - blk, 0.0)
+
+
+def _free_for_product(conn, pid, plan_id=None):
+    """Return unreserved (free) stock for a product, optionally including a plan's own reservation."""
+    return _stock_breakdown(conn, pid, plan_id=plan_id)[2]
+
+
+def product_reservations(conn, pid, exclude_plan_id=None):
+    """Return active production-plan stock reservations for a product."""
+    sql = """
+        SELECT sr.plan_id,
+               pp.plan_no,
+               pp.plan_date,
+               pp.status AS plan_status,
+               SUM(sr.qty) AS qty,
+               u.name AS uom
+        FROM stock_reservation sr
+        JOIN prod_plan pp ON pp.id = sr.plan_id
+        JOIN m_product mp ON mp.id = sr.product_id
+        JOIN m_uom u ON u.id = mp.uom_id
+        WHERE sr.product_id = :p AND sr.active = 1
+    """
+    params = {"p": pid}
+    if exclude_plan_id:
+        sql += " AND sr.plan_id <> :pl"
+        params["pl"] = exclude_plan_id
+    sql += " GROUP BY sr.plan_id, pp.plan_no, pp.plan_date, pp.status, u.name HAVING SUM(sr.qty) > 0 ORDER BY pp.id DESC"
+    rows = db.all_(conn, sql, **params)
+    for r in rows:
+        r["qty"] = float(r["qty"])
+    return rows
+
+
 @login_required
 def balance():
     pid = request.args.get("product_id")
     bc = request.args.get("barcode")
     gid = request.args.get("godown_id")
     bno = request.args.get("bin_no")
+    plan_id = request.args.get("plan_id")
     with db.tx() as conn:
         if bc and gid:
             bal = db.scalar(conn, "SELECT COALESCE(SUM(qty),0) FROM stock_ledger WHERE barcode=:b AND godown_id=:g AND bin_no=:n", b=bc, g=gid, n=bno or "")
@@ -140,7 +182,46 @@ def balance():
             bal = db.scalar(conn, "SELECT COALESCE(SUM(qty),0) FROM stock_ledger WHERE barcode=:b", b=bc)
         else:
             bal = 0
-    return jsonify({"balance": float(bal)})
+
+        raw_bal = float(bal or 0)
+        bal = raw_bal
+        resolved_pid = pid or (db.scalar(conn, "SELECT product_id FROM stock_ledger WHERE barcode=:b LIMIT 1", b=bc) if bc else None)
+        total_on_hand = raw_bal
+        effective_reserved = 0.0
+        effective_free = raw_bal
+        res_list = []
+        if resolved_pid:
+            total_on_hand, effective_reserved, effective_free = _stock_breakdown(conn, resolved_pid, plan_id=plan_id)
+            if bal > 0:
+                bal = min(bal, effective_free)
+            res_list = product_reservations(conn, resolved_pid, exclude_plan_id=plan_id)
+    return jsonify({
+        "balance": bal,
+        "on_hand": raw_bal,
+        "total_on_hand": total_on_hand,
+        "reserved_qty": effective_reserved,
+        "free_stock": effective_free,
+        "reservations": res_list,
+    })
+
+
+@login_required
+def reservations():
+    """Return active production-plan reservations and stock summary for a product."""
+    pid = request.args.get("product_id")
+    if not pid:
+        return jsonify({"error": "product_id is required"}), 400
+    plan_id = request.args.get("plan_id")
+    with db.tx() as conn:
+        tot, blk, free = _stock_breakdown(conn, pid, plan_id=plan_id)
+        res_list = product_reservations(conn, pid, exclude_plan_id=plan_id)
+    return jsonify({
+        "product_id": int(pid),
+        "on_hand": tot,
+        "reserved_qty": blk,
+        "free_stock": free,
+        "reservations": res_list,
+    })
 
 
 @login_required
@@ -149,6 +230,7 @@ def batches():
     if not pid:
         return jsonify([])
     gid = request.args.get("godown_id")
+    plan_id = request.args.get("plan_id")
     with db.tx() as conn:
         q = """
             SELECT s.batch_no, s.godown_id, g.name AS godown_name, s.bin_no,
@@ -165,8 +247,9 @@ def batches():
             params["g"] = gid
         q += " GROUP BY s.batch_no, s.godown_id, g.name, s.bin_no, u.name HAVING SUM(s.qty) > 0 ORDER BY s.batch_no"
         rows = db.all_(conn, q, **params)
+        free = _free_for_product(conn, pid, plan_id=plan_id)
         for r in rows:
-            r["available_qty"] = float(r["available_qty"])
+            r["available_qty"] = min(float(r["available_qty"]), free)
     return jsonify(rows)
 
 

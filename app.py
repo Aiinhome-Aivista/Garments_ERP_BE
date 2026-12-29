@@ -359,6 +359,10 @@ def stock_report():
 def stock_balance():
     return stock_controller.balance()
 
+@app.route('/api/stock/reservations', methods=['GET'])
+def stock_reservations():
+    return stock_controller.reservations()
+
 @app.route('/api/stock/batches', methods=['GET'])
 def stock_batches():
     return stock_controller.batches()

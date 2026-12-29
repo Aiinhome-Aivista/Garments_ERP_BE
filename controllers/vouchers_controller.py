@@ -471,10 +471,11 @@ def validate_stock_deduction(conn, movements, *, plan_id=None):
         own_qty = sum((D(r["qty"]) for r in own), D(0))
         available = max(on_hand - reserved + own_qty, D(0))
         need = required[pid]
-        if plan_id is not None and need > own_qty:
-            raise ApiError(f"Insufficient stock reserved for this Production Plan (Product #{pid}, Reserved: {own_qty}, Requested: {need})")
-        if need > available:
-            raise ApiError(f"Insufficient stock after protecting Production Plan reservations (Product #{pid}, Available: {available}, Requested: {need})")
+        if (plan_id is not None and need > own_qty) or need > available:
+            pname = db.scalar(conn, "SELECT item_name FROM m_product WHERE id=:p", p=pid) or f"Product #{pid}"
+            if plan_id is not None and need > own_qty:
+                raise ApiError(f"Insufficient stock reserved for this Production Plan ({pname}, Reserved: {own_qty}, Requested: {need})")
+            raise ApiError(f"Insufficient stock after protecting Production Plan reservations ({pname}, Available: {available}, Requested: {need})")
 
         location_stock = {}
         batch_stock = {}
