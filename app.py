@@ -56,7 +56,7 @@ def handle_exception(error):
     traceback.print_exc()
     return jsonify({"error": str(error)}), 500
 
-from controllers import auth_controller, dashboard_controller, integrations_controller, masters_controller, planning_controller, pricing_controller, sampling_controller, stock_controller, vouchers_controller
+from controllers import auth_controller, dashboard_controller, integrations_controller, job_work_controller, masters_controller, planning_controller, pricing_controller, sampling_controller, stock_controller, vouchers_controller
 
 @app.route("/")
 def home():
@@ -310,6 +310,42 @@ def sampling_assign_design_no(sid):
 @app.route('/api/sampling/<int:sid>/create-product', methods=['POST'])
 def sampling_create_product(sid):
     return sampling_controller.create_finished_product(sid=sid)
+
+@app.route('/api/job-work/plans', methods=['GET'])
+def job_work_plans():
+    return job_work_controller.list_plans()
+
+@app.route('/api/job-work/plan-details/<int:plan_id>', methods=['GET'])
+def job_work_plan_details(plan_id):
+    return job_work_controller.plan_details(plan_id=plan_id)
+
+@app.route('/api/job-work', methods=['GET'])
+def job_work_list():
+    return job_work_controller.list_()
+
+@app.route('/api/job-work', methods=['POST'])
+def job_work_create():
+    return job_work_controller.create()
+
+@app.route('/api/job-work/<int:jid>', methods=['GET'])
+def job_work_get(jid):
+    return job_work_controller.get_(jid=jid)
+
+@app.route('/api/job-work/<int:jid>/issue', methods=['POST'])
+def job_work_issue(jid):
+    return job_work_controller.issue_materials(jid=jid)
+
+@app.route('/api/job-work/<int:jid>/complete', methods=['POST'])
+def job_work_complete(jid):
+    return job_work_controller.receive_and_complete(jid=jid)
+
+@app.route('/api/job-work/<int:jid>/approve', methods=['POST'])
+def job_work_approve(jid):
+    return job_work_controller.approve(jid=jid)
+
+@app.route('/api/job-work/report', methods=['GET'])
+def job_work_report():
+    return job_work_controller.report()
 
 @app.route('/api/requisitions', methods=['GET'])
 def planning_req_list():
