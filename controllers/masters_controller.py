@@ -845,7 +845,7 @@ def get_eligible_materials():
             LEFT JOIN m_product_category c ON c.id = p.category_id
             JOIN m_uom u ON u.id = p.uom_id
             WHERE p.active = 1
-            ORDER BY p.item_name
+            ORDER BY p.id DESC
         """)
         p_ids = [r["id"] for r in rows]
         uoms_map = {}
