@@ -20,6 +20,30 @@ def _next_job_no(conn):
     return f"JWO/{n:04d}"
 
 
+def _release_plan_reservation(conn, plan_id, product_id, qty_to_release):
+    """Consume/release up to qty_to_release from active stock_reservation rows for (plan_id, product_id)."""
+    rem = D(qty_to_release)
+    if not plan_id or rem <= 0:
+        return
+    rows = db.all_(
+        conn,
+        "SELECT id, qty FROM stock_reservation WHERE plan_id=:pl AND product_id=:p AND active=1 ORDER BY id FOR UPDATE",
+        pl=plan_id, p=product_id,
+    )
+    for r in rows:
+        if rem <= 0:
+            break
+        cur = D(r["qty"])
+        take = min(cur, rem)
+        new_q = max(cur - take, D(0))
+        db.run(
+            conn,
+            "UPDATE stock_reservation SET qty=:q, active=:a WHERE id=:i",
+            q=new_q, a=1 if new_q > 0 else 0, i=r["id"],
+        )
+        rem -= take
+
+
 @require("planning", "view")
 def list_plans():
     """Return active/accepted production plans for Job Work Order selection."""
@@ -507,6 +531,9 @@ def issue_materials(jid):
 
         h_row = db.one(conn, "SELECT * FROM txn_header WHERE id = :i", i=hid)
         post_stock(conn, h_row, {"stock": -1})
+
+        for mid, need in mat_needs.items():
+            _release_plan_reservation(conn, jwo["plan_id"], mid, need)
 
         if jwo["status"] == "Open":
             db.run(conn, "UPDATE job_work_order SET status = 'Issued' WHERE id = :i", i=jid)
