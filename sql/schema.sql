@@ -37,8 +37,10 @@ CREATE TABLE IF NOT EXISTS m_branch (
   contact_person VARCHAR(80),
   mobile VARCHAR(20),
   email VARCHAR(120),
+  default_party_id INT NULL,
   active TINYINT(1) NOT NULL DEFAULT 1,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (default_party_id) REFERENCES m_ledger(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS m_godown (
@@ -357,10 +359,60 @@ CREATE TABLE IF NOT EXISTS api_client (
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB;
 
+-- LOT and its planning tables must exist before voucher headers.
+CREATE TABLE IF NOT EXISTS prod_plan (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  plan_no VARCHAR(60) NOT NULL UNIQUE,
+  plan_date DATE NOT NULL,
+  status VARCHAR(12) NOT NULL DEFAULT 'Accepted',   -- Draft | Accepted | Completed | Cancelled
+  remarks VARCHAR(500) NULL,
+  txn_type_id INT NULL,
+  requisition_id INT NULL,
+  idempotency_key VARCHAR(64) NULL UNIQUE,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_plan_fg (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  plan_id INT NOT NULL,
+  product_id INT NOT NULL,
+  required_qty DECIMAL(16,3) NOT NULL,
+  free_stock DECIMAL(16,3) NOT NULL,
+  balance_qty DECIMAL(16,3) NOT NULL,
+  planned_produce_qty DECIMAL(16,3) NULL,
+  excess_free_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_no VARCHAR(60) NOT NULL UNIQUE,
+  plan_id INT NOT NULL,
+  plan_fg_id INT NOT NULL,
+  parent_lot_id INT NULL,
+  product_id INT NOT NULL,
+  planned_qty DECIMAL(16,3) NOT NULL,
+  order_tagged_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  free_stock_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Open',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_lot_plan (plan_id),
+  FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  FOREIGN KEY (plan_fg_id) REFERENCES prod_plan_fg(id) ON DELETE CASCADE,
+  FOREIGN KEY (parent_lot_id) REFERENCES prod_lot(id) ON DELETE SET NULL,
+  FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
 -- ---------------------------------------------------------------- vouchers
 CREATE TABLE IF NOT EXISTS txn_header (
   id INT AUTO_INCREMENT PRIMARY KEY,
   doc_type VARCHAR(30) NOT NULL,                    -- sales_order, challan, sales, ...
+  order_type VARCHAR(20) NOT NULL DEFAULT 'Customer Order',
   txn_type_id INT NOT NULL,
   branch_id INT NOT NULL,
   voucher_no VARCHAR(60) NOT NULL,
@@ -378,6 +430,7 @@ CREATE TABLE IF NOT EXISTS txn_header (
   total_product_value DECIMAL(16,2) NOT NULL DEFAULT 0,
   total_value DECIMAL(16,2) NOT NULL DEFAULT 0,
   packing_list_id INT NULL,                         -- sales invoice -> challan
+  lot_id INT NULL,                                  -- material issue -> prod_lot
   ref_voucher_id INT NULL,                          -- returns -> original invoice
   ref_doc_no VARCHAR(60) NULL,                      -- party document no
   ref_doc_date DATE NULL,
@@ -397,7 +450,8 @@ CREATE TABLE IF NOT EXISTS txn_header (
   KEY ix_hdr_party (party_id),
   FOREIGN KEY (txn_type_id) REFERENCES m_txn_type(id),
   FOREIGN KEY (branch_id) REFERENCES m_branch(id),
-  FOREIGN KEY (party_id) REFERENCES m_ledger(id)
+  FOREIGN KEY (party_id) REFERENCES m_ledger(id),
+  CONSTRAINT fk_hdr_lot FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS requisition (
@@ -407,6 +461,7 @@ CREATE TABLE IF NOT EXISTS requisition (
   source VARCHAR(10) NOT NULL DEFAULT 'Manual',     -- Planning | Manual
   plan_id INT NULL,
   status VARCHAR(12) NOT NULL DEFAULT 'Open',       -- Open | Closed | Cancelled
+  close_mode VARCHAR(10) NULL,                      -- Manual | Auto
   remarks VARCHAR(500) NULL,
   txn_type_id INT NULL,
   created_by INT NULL,
@@ -418,9 +473,12 @@ CREATE TABLE IF NOT EXISTS requisition_item (
   requisition_id INT NOT NULL,
   product_id INT NOT NULL,
   qty DECIMAL(16,3) NOT NULL,
+  godown_id INT NULL,
+  required_date DATE NULL,
   remark VARCHAR(255) NULL,
   FOREIGN KEY (requisition_id) REFERENCES requisition(id) ON DELETE CASCADE,
-  FOREIGN KEY (product_id) REFERENCES m_product(id)
+  FOREIGN KEY (product_id) REFERENCES m_product(id),
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS txn_item (
@@ -491,42 +549,114 @@ CREATE TABLE IF NOT EXISTS stock_ledger (
   godown_id INT NOT NULL,
   bin_no VARCHAR(40) NOT NULL DEFAULT '',
   qty DECIMAL(16,3) NOT NULL,                       -- + in, - out
+  plan_id INT NULL,
+  allocation_tag VARCHAR(20) NULL,                  -- ORDER | FREE_STOCK
   KEY ix_stock_bc (barcode, godown_id, bin_no),
   KEY ix_stock_prod (product_id),
   KEY ix_stock_hdr (header_id),
+  KEY ix_stock_plan (plan_id),
   FOREIGN KEY (header_id) REFERENCES txn_header(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 -- ---------------------------------------------------------------- production planning
-CREATE TABLE IF NOT EXISTS prod_plan (
-  id INT AUTO_INCREMENT PRIMARY KEY,
-  plan_no VARCHAR(60) NOT NULL UNIQUE,
-  plan_date DATE NOT NULL,
-  status VARCHAR(12) NOT NULL DEFAULT 'Accepted',   -- Accepted | Cancelled
-  remarks VARCHAR(500) NULL,
-  txn_type_id INT NULL,
-  requisition_id INT NULL,
-  created_by INT NULL,
-  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB;
-
 CREATE TABLE IF NOT EXISTS prod_plan_order (
   id INT AUTO_INCREMENT PRIMARY KEY,
   plan_id INT NOT NULL,
   order_id INT NOT NULL,
+  order_item_id INT NULL,
+  product_id INT NULL,
+  pending_qty_at_plan_time DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  planned_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  KEY ix_ppo_order_item (order_item_id),
   FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
-  FOREIGN KEY (order_id) REFERENCES txn_header(id)
+  FOREIGN KEY (order_id) REFERENCES txn_header(id),
+  FOREIGN KEY (order_item_id) REFERENCES txn_item(id) ON DELETE SET NULL,
+  FOREIGN KEY (product_id) REFERENCES m_product(id) ON DELETE SET NULL
 ) ENGINE=InnoDB;
 
-CREATE TABLE IF NOT EXISTS prod_plan_fg (
+CREATE TABLE IF NOT EXISTS prod_lot_process (
   id INT AUTO_INCREMENT PRIMARY KEY,
-  plan_id INT NOT NULL,
+  lot_id INT NOT NULL,
+  process_id INT NOT NULL,
+  seq INT NOT NULL DEFAULT 1,
+  worker_id INT NULL,
+  assigned_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  completed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wip_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+  started_at DATETIME NULL,
+  completed_at DATETIME NULL,
+  remarks VARCHAR(500) NULL,
+  KEY ix_plp_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (process_id) REFERENCES m_process(id),
+  FOREIGN KEY (worker_id) REFERENCES m_ledger(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_qc (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  qc_date DATE NOT NULL,
+  inspected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  passed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Passed',
+  inspector_id INT NULL,
+  remarks VARCHAR(500) NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plq_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_consumption (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
   product_id INT NOT NULL,
-  required_qty DECIMAL(16,3) NOT NULL,
-  free_stock DECIMAL(16,3) NOT NULL,
-  balance_qty DECIMAL(16,3) NOT NULL,
-  FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  consumed_qty DECIMAL(16,3) NOT NULL,
+  consumption_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plc_lot (lot_id),
+  KEY ix_plc_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
   FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_return (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NOT NULL DEFAULT '',
+  barcode VARCHAR(60) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  return_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plr_lot (lot_id),
+  KEY ix_plr_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (product_id) REFERENCES m_product(id),
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id),
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS prod_plan_material (
@@ -534,11 +664,119 @@ CREATE TABLE IF NOT EXISTS prod_plan_material (
   plan_id INT NOT NULL,
   product_id INT NOT NULL,
   required_qty DECIMAL(16,3) NOT NULL,
+  total_stock DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  blocked_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
   free_stock DECIMAL(16,3) NOT NULL,
   po_pending DECIMAL(16,3) NOT NULL,
   shortfall_qty DECIMAL(16,3) NOT NULL,
+  override_pr_qty DECIMAL(16,3) NULL,
   FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
   FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_no VARCHAR(60) NOT NULL UNIQUE,
+  plan_id INT NOT NULL,
+  plan_fg_id INT NOT NULL,
+  parent_lot_id INT NULL,
+  product_id INT NOT NULL,
+  planned_qty DECIMAL(16,3) NOT NULL,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Open',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_lot_plan (plan_id),
+  FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  FOREIGN KEY (plan_fg_id) REFERENCES prod_plan_fg(id) ON DELETE CASCADE,
+  FOREIGN KEY (parent_lot_id) REFERENCES prod_lot(id) ON DELETE SET NULL,
+  FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_process (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  process_id INT NOT NULL,
+  seq INT NOT NULL DEFAULT 1,
+  worker_id INT NULL,
+  assigned_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  completed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wip_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+  started_at DATETIME NULL,
+  completed_at DATETIME NULL,
+  remarks VARCHAR(500) NULL,
+  KEY ix_plp_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (process_id) REFERENCES m_process(id),
+  FOREIGN KEY (worker_id) REFERENCES m_ledger(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_qc (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  qc_date DATE NOT NULL,
+  inspected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  passed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Passed',
+  inspector_id INT NULL,
+  remarks VARCHAR(500) NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plq_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_consumption (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  consumed_qty DECIMAL(16,3) NOT NULL,
+  consumption_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plc_lot (lot_id),
+  KEY ix_plc_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_return (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NOT NULL DEFAULT '',
+  barcode VARCHAR(60) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  return_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plr_lot (lot_id),
+  KEY ix_plr_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (product_id) REFERENCES m_product(id),
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id),
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id)
 ) ENGINE=InnoDB;
 
 CREATE TABLE IF NOT EXISTS stock_reservation (
@@ -547,7 +785,247 @@ CREATE TABLE IF NOT EXISTS stock_reservation (
   product_id INT NOT NULL,
   qty DECIMAL(16,3) NOT NULL,
   active TINYINT(1) NOT NULL DEFAULT 1,
+  grn_item_id INT NULL,
   KEY ix_res_prod (product_id, active),
+  UNIQUE KEY uq_res_grn_item (grn_item_id),
   FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  FOREIGN KEY (product_id) REFERENCES m_product(id),
+  CONSTRAINT fk_res_grn_item FOREIGN KEY (grn_item_id) REFERENCES txn_item(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_no VARCHAR(60) NOT NULL UNIQUE,
+  plan_id INT NOT NULL,
+  plan_fg_id INT NOT NULL,
+  parent_lot_id INT NULL,
+  product_id INT NOT NULL,
+  planned_qty DECIMAL(16,3) NOT NULL,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Open',
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_lot_plan (plan_id),
+  FOREIGN KEY (plan_id) REFERENCES prod_plan(id) ON DELETE CASCADE,
+  FOREIGN KEY (plan_fg_id) REFERENCES prod_plan_fg(id) ON DELETE CASCADE,
+  FOREIGN KEY (parent_lot_id) REFERENCES prod_lot(id) ON DELETE SET NULL,
   FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_process (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  process_id INT NOT NULL,
+  seq INT NOT NULL DEFAULT 1,
+  worker_id INT NULL,
+  assigned_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  completed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wip_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Pending',
+  started_at DATETIME NULL,
+  completed_at DATETIME NULL,
+  remarks VARCHAR(500) NULL,
+  KEY ix_plp_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (process_id) REFERENCES m_process(id),
+  FOREIGN KEY (worker_id) REFERENCES m_ledger(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_qc (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  qc_date DATE NOT NULL,
+  inspected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  passed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rejected_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  rework_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  wastage_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  status VARCHAR(20) NOT NULL DEFAULT 'Passed',
+  inspector_id INT NULL,
+  remarks VARCHAR(500) NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plq_lot (lot_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_consumption (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  consumed_qty DECIMAL(16,3) NOT NULL,
+  consumption_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plc_lot (lot_id),
+  KEY ix_plc_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (product_id) REFERENCES m_product(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS prod_lot_return (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  lot_id INT NOT NULL,
+  issue_header_id INT NOT NULL,
+  issue_item_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NOT NULL DEFAULT '',
+  barcode VARCHAR(60) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  return_date DATE NOT NULL,
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_plr_lot (lot_id),
+  KEY ix_plr_issue_item (issue_item_id),
+  FOREIGN KEY (lot_id) REFERENCES prod_lot(id) ON DELETE CASCADE,
+  FOREIGN KEY (issue_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (issue_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id),
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id),
+  FOREIGN KEY (product_id) REFERENCES m_product(id),
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id),
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id)
+) ENGINE=InnoDB;
+
+-- ---------------------------------------------------------------- sampling
+CREATE TABLE IF NOT EXISTS sample_order (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  sample_no VARCHAR(60) NOT NULL UNIQUE,
+  sample_date DATE NOT NULL,
+  branch_id INT NULL,
+  designer_id INT NULL,
+  sample_name VARCHAR(150) NOT NULL,
+  design_no VARCHAR(80) NULL,
+  target_qty DECIMAL(16,3) NOT NULL DEFAULT 1.000,
+  received_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  uom_id INT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'Open',
+  remarks VARCHAR(500) NULL,
+  created_by INT NULL,
+  approved_by INT NULL,
+  approved_at DATETIME NULL,
+  finished_product_id INT NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_sample_date (sample_date),
+  KEY ix_sample_designer (designer_id),
+  FOREIGN KEY (branch_id) REFERENCES m_branch(id) ON DELETE SET NULL,
+  FOREIGN KEY (designer_id) REFERENCES m_ledger(id) ON DELETE SET NULL,
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id) ON DELETE SET NULL,
+  FOREIGN KEY (finished_product_id) REFERENCES m_product(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS sample_material_issue (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  sample_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  material_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NULL,
+  barcode VARCHAR(40) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  consumed_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  returned_qty DECIMAL(16,3) NOT NULL DEFAULT 0.000,
+  uom_id INT NOT NULL,
+  issue_date DATE NOT NULL,
+  remarks VARCHAR(255) NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_smi_sample (sample_id),
+  KEY ix_smi_hdr (txn_header_id),
+  FOREIGN KEY (sample_id) REFERENCES sample_order(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id) ON DELETE RESTRICT,
+  FOREIGN KEY (material_id) REFERENCES m_product(id) ON DELETE RESTRICT,
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id) ON DELETE RESTRICT,
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS sample_receipt (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  sample_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NULL,
+  barcode VARCHAR(40) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  receipt_date DATE NOT NULL,
+  remarks VARCHAR(255) NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_sr_sample (sample_id),
+  KEY ix_sr_hdr (txn_header_id),
+  FOREIGN KEY (sample_id) REFERENCES sample_order(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id) ON DELETE RESTRICT,
+  FOREIGN KEY (product_id) REFERENCES m_product(id) ON DELETE RESTRICT,
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id) ON DELETE RESTRICT,
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS sample_material_return (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  sample_id INT NOT NULL,
+  issue_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  material_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NULL,
+  barcode VARCHAR(40) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  return_date DATE NOT NULL,
+  remarks VARCHAR(255) NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_smr_sample (sample_id),
+  KEY ix_smr_issue (issue_id),
+  KEY ix_smr_hdr (txn_header_id),
+  FOREIGN KEY (sample_id) REFERENCES sample_order(id) ON DELETE RESTRICT,
+  FOREIGN KEY (issue_id) REFERENCES sample_material_issue(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id) ON DELETE RESTRICT,
+  FOREIGN KEY (material_id) REFERENCES m_product(id) ON DELETE RESTRICT,
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id) ON DELETE RESTRICT,
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS sample_receipt (
+  id INT AUTO_INCREMENT PRIMARY KEY,
+  sample_id INT NOT NULL,
+  txn_header_id INT NOT NULL,
+  txn_item_id INT NOT NULL,
+  product_id INT NOT NULL,
+  godown_id INT NOT NULL,
+  bin_no VARCHAR(40) NULL,
+  barcode VARCHAR(40) NOT NULL,
+  batch_no VARCHAR(60) NULL,
+  qty DECIMAL(16,3) NOT NULL,
+  uom_id INT NOT NULL,
+  receipt_date DATE NOT NULL,
+  remarks VARCHAR(255) NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY ix_sr_sample (sample_id),
+  KEY ix_sr_hdr (txn_header_id),
+  FOREIGN KEY (sample_id) REFERENCES sample_order(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_header_id) REFERENCES txn_header(id) ON DELETE RESTRICT,
+  FOREIGN KEY (txn_item_id) REFERENCES txn_item(id) ON DELETE RESTRICT,
+  FOREIGN KEY (product_id) REFERENCES m_product(id) ON DELETE RESTRICT,
+  FOREIGN KEY (godown_id) REFERENCES m_godown(id) ON DELETE RESTRICT,
+  FOREIGN KEY (uom_id) REFERENCES m_uom(id) ON DELETE RESTRICT
 ) ENGINE=InnoDB;

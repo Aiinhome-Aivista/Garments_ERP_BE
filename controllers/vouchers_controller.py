@@ -12,7 +12,7 @@ from app.vouchers_cfg import ITEM_COLS, RATE_IN, RATE_ON, VOUCHERS
 
 
 HEADER_TEXT = ["retailer_name", "remarks", "ref_doc_no"]
-HEADER_INT = ["salesman_id", "broker_id", "ref_voucher_id", "packing_list_id"]
+HEADER_INT = ["salesman_id", "broker_id", "ref_voucher_id", "packing_list_id", "lot_id"]
 HEADER_DATE = ["ref_doc_date"]
 LOGISTICS_DATES = ["einvoice_date", "eway_bill_date", "courier_slip_date", "transporter_cn_date"]
 LOGISTICS_TEXT = ["einvoice_no", "eway_bill_no", "courier_slip_no", "transporter_cn_no"]
@@ -36,7 +36,7 @@ def cfg(doc):
 def _fmt_no(tt, n):
     return f"{tt['prefix'] or ''}{str(n).zfill(4)}{tt['suffix'] or ''}"
 
-def next_number(conn, txn_type_id, kind, commit=True):
+def next_number(conn, txn_type_id, kind, commit=True, *, general_kind=None):
     if not txn_type_id:
         tt = db.one(conn, "SELECT * FROM m_txn_type WHERE txn_kind=:k AND active=1 LIMIT 1", k=kind)
         if not tt:
@@ -45,7 +45,7 @@ def next_number(conn, txn_type_id, kind, commit=True):
     tt = db.one(conn, "SELECT * FROM m_txn_type WHERE id=:i" + (" FOR UPDATE" if commit else ""), i=txn_type_id)
     if not tt or not tt["active"]:
         raise ApiError("Pick a valid transaction type", field="txn_type_id")
-    if tt["txn_kind"] != kind:
+    if tt["txn_kind"] != kind and tt["txn_kind"] != general_kind:
         raise ApiError(f"Transaction type '{tt['name']}' is for {tt['txn_kind']}, not {kind}", field="txn_type_id")
     n = max(tt["max_number"], tt["start_number"] - 1) + 1
     if commit:
@@ -240,15 +240,17 @@ def compute(conn, items, ledgers):
 
 # ------------------------------------------------------------------ reads
 HDR_SQL = """
-SELECT h.*, tt.name AS `txn_type_id__label`, b.name AS `branch_id__label`, pa.name AS `party_id__label`,
+SELECT h.*, tt.name AS `txn_type_id__label`, tt.txn_kind, b.name AS `branch_id__label`, pa.name AS `party_id__label`,
        pa.state AS party_state, la.name AS party_account, sm.name AS `salesman_id__label`, bk.name AS `broker_id__label`,
        rv.voucher_no AS `ref_voucher_id__label`, rv.voucher_date AS ref_voucher_date, pl.voucher_no AS `packing_list_id__label`,
+       lt.lot_no AS lot_no, lt.lot_no AS `lot_id__label`,
        tr.name AS `transporter_id__label`
 FROM txn_header h
 JOIN m_txn_type tt ON tt.id=h.txn_type_id JOIN m_branch b ON b.id=h.branch_id JOIN m_ledger pa ON pa.id=h.party_id
 LEFT JOIN m_ledger_account la ON la.id=pa.ledger_account_id
 LEFT JOIN m_ledger sm ON sm.id=h.salesman_id LEFT JOIN m_ledger bk ON bk.id=h.broker_id
 LEFT JOIN txn_header rv ON rv.id=h.ref_voucher_id LEFT JOIN txn_header pl ON pl.id=h.packing_list_id
+LEFT JOIN prod_lot lt ON lt.id=h.lot_id
 LEFT JOIN m_ledger tr ON tr.id=h.transporter_id
 """
 
@@ -364,12 +366,13 @@ SELECT * FROM (
 REQ_PENDING_SQL = """
 SELECT * FROM (
  SELECT r.id AS src_header_id, r.req_no AS src_no, r.req_date AS src_date, ri.id AS req_item_id, ri.product_id,
+        ri.godown_id, g.name AS `godown_id__label`, ri.required_date,
         p.item_name, p.gst_rate, u.name AS uom, r.req_no AS indent_no, p.enable_batch,
         ROUND(ri.qty - COALESCE((SELECT SUM(x.qty * COALESCE(x.factor, 1.0)) FROM txn_item x JOIN txn_header xh ON xh.id=x.header_id
                            WHERE x.req_item_id=ri.id AND xh.approval_status<>'Rejected' AND xh.id<>:excl),0), 3) AS pending_qty
  FROM requisition_item ri JOIN requisition r ON r.id=ri.requisition_id JOIN m_product p ON p.id=ri.product_id
- JOIN m_uom u ON u.id=p.uom_id WHERE r.status='Open'
-) t WHERE pending_qty>0 ORDER BY src_date, src_header_id
+ JOIN m_uom u ON u.id=p.uom_id LEFT JOIN m_godown g ON g.id=ri.godown_id WHERE r.status='Open'
+) t WHERE pending_qty>0 ORDER BY src_date DESC, src_header_id DESC, req_item_id ASC
 """
 
 def pending_lines(conn, doc, party_id=None, exclude=0):
@@ -425,46 +428,309 @@ def batch_balance(conn, product_id, batch_no, godown_id=None, exclude_header=0):
         params["g"] = godown_id
     return D(db.scalar(conn, q, **params))
 
+def lock_stock_reservations(conn):
+    # All numbering series share inventory. Use the same transaction lock for
+    # plan acceptance and stock deductions, including transactions without a LOT.
+    return db.all_(
+        conn,
+        "SELECT id FROM m_txn_type WHERE txn_kind=:k ORDER BY id FOR UPDATE",
+        k="Production Plan",
+    )
+
+
+def validate_stock_deduction(conn, movements, *, plan_id=None):
+    required = {}
+    locations = {}
+    batches = {}
+    for it in movements:
+        pid, qty = it["product_id"], D(it["primary_qty"])
+        required[pid] = required.get(pid, D(0)) + qty
+        key = (pid, it["barcode"], it["godown_id"], it["bin_no"] or "")
+        locations[key] = locations.get(key, D(0)) + qty
+        if it.get("batch_no"):
+            key = (pid, it["batch_no"], it["godown_id"])
+            batches[key] = batches.get(key, D(0)) + qty
+
+    plan_rows = {}
+    for pid in sorted(required):
+        # Locking reads see current stock even if voucher or Sampling code has
+        # already opened a repeatable-read snapshot before taking the shared lock.
+        ledger = db.all_(
+            conn,
+            "SELECT barcode, godown_id, bin_no, batch_no, qty FROM stock_ledger WHERE product_id=:p FOR UPDATE",
+            p=pid,
+        )
+        reservations = db.all_(
+            conn,
+            "SELECT id, plan_id, qty FROM stock_reservation WHERE product_id=:p AND active=1 ORDER BY id FOR UPDATE",
+            p=pid,
+        )
+        on_hand = sum((D(r["qty"]) for r in ledger), D(0))
+        reserved = sum((D(r["qty"]) for r in reservations), D(0))
+        own = [r for r in reservations if r["plan_id"] == plan_id]
+        own_qty = sum((D(r["qty"]) for r in own), D(0))
+        available = max(on_hand - reserved + own_qty, D(0))
+        need = required[pid]
+        if (plan_id is not None and need > own_qty) or need > available:
+            pname = db.scalar(conn, "SELECT item_name FROM m_product WHERE id=:p", p=pid) or f"Product #{pid}"
+            if plan_id is not None and need > own_qty:
+                raise ApiError(f"Insufficient stock reserved for this Production Plan ({pname}, Reserved: {own_qty}, Requested: {need})")
+            raise ApiError(f"Insufficient stock after protecting Production Plan reservations ({pname}, Available: {available}, Requested: {need})")
+
+        location_stock = {}
+        batch_stock = {}
+        for row in ledger:
+            key = (pid, row["barcode"], row["godown_id"], row["bin_no"] or "")
+            location_stock[key] = location_stock.get(key, D(0)) + D(row["qty"])
+            if row.get("batch_no"):
+                key = (pid, row["batch_no"], row["godown_id"])
+                batch_stock[key] = batch_stock.get(key, D(0)) + D(row["qty"])
+        for key, qty in locations.items():
+            if key[0] == pid and qty > location_stock.get(key, D(0)):
+                raise ApiError(f"Not enough stock in barcode {key[1]} (godown/bin selected). Reduce the quantity.")
+        for key, qty in batches.items():
+            if key[0] == pid and qty > batch_stock.get(key, D(0)):
+                raise ApiError(f"Not enough stock in Batch '{key[1]}' (godown selected). Reduce the quantity.")
+        plan_rows[pid] = own
+    return required, plan_rows
+
+
+def _reserve_grn_materials(conn, hid):
+    receipts = db.all_(
+        conn,
+        """
+        SELECT receipt.id AS grn_item_id, receipt.product_id, r.plan_id, sl.qty AS received_qty
+        FROM txn_item receipt
+        JOIN txn_header grn ON grn.id=receipt.header_id
+        JOIN txn_item po_item ON po_item.id=receipt.src_item_id AND po_item.product_id=receipt.product_id
+        JOIN txn_header po ON po.id=po_item.header_id AND po.doc_type='purchase_order'
+            AND po.approval_status='Approved' AND po.party_id=grn.party_id
+        JOIN requisition_item ri ON ri.id=po_item.req_item_id AND ri.product_id=receipt.product_id
+        JOIN requisition r ON r.id=ri.requisition_id AND r.source='Planning' AND r.status<>'Cancelled'
+        JOIN stock_ledger sl ON sl.header_id=grn.id AND sl.item_id=receipt.id
+            AND sl.product_id=receipt.product_id AND sl.qty>0
+        WHERE grn.id=:h AND grn.doc_type='grn' AND grn.approval_status='Approved'
+          AND (receipt.src_header_id IS NULL OR receipt.src_header_id=po.id)
+        ORDER BY r.plan_id, receipt.product_id, receipt.id
+        """,
+        h=hid,
+    )
+    for receipt in receipts:
+        plan_id, product_id = receipt["plan_id"], receipt["product_id"]
+        plan = db.one(conn, "SELECT status FROM prod_plan WHERE id=:i FOR UPDATE", i=plan_id)
+        if not plan or plan["status"] != "Accepted":
+            continue
+        if db.scalar(conn, "SELECT id FROM stock_reservation WHERE grn_item_id=:i", i=receipt["grn_item_id"]):
+            continue
+
+        required = D(db.scalar(
+            conn,
+            "SELECT SUM(required_qty) FROM prod_plan_material WHERE plan_id=:pl AND product_id=:p",
+            pl=plan_id, p=product_id,
+        ))
+        if required <= 0:
+            continue
+        # A product can also be reserved as finished stock within the same plan.
+        finished = D(db.scalar(
+            conn,
+            "SELECT SUM(required_qty - balance_qty) FROM prod_plan_fg WHERE plan_id=:pl AND product_id=:p",
+            pl=plan_id, p=product_id,
+        ))
+        reserved = D(db.scalar(
+            conn,
+            "SELECT SUM(qty) FROM stock_reservation WHERE plan_id=:pl AND product_id=:p AND active=1",
+            pl=plan_id, p=product_id,
+        ))
+        net_issued = D(db.scalar(
+            conn,
+            "SELECT -SUM(sl.qty) FROM stock_ledger sl JOIN txn_header h ON h.id=sl.header_id "
+            "JOIN prod_lot l ON l.id=h.lot_id "
+            "WHERE l.plan_id=:pl AND sl.product_id=:p AND h.approval_status='Approved' "
+            "AND h.doc_type IN ('material_issue', 'lot_material_return')",
+            pl=plan_id, p=product_id,
+        ))
+        free = D(db.scalar(
+            conn,
+            "SELECT COALESCE((SELECT SUM(qty) FROM stock_ledger WHERE product_id=:p), 0) "
+            "- COALESCE((SELECT SUM(qty) FROM stock_reservation WHERE product_id=:p AND active=1), 0)",
+            p=product_id,
+        ))
+        reserve_qty = min(D(receipt["received_qty"]), required + finished - reserved - net_issued, free)
+        if reserve_qty > 0:
+            db.insert(conn, "stock_reservation", {
+                "plan_id": plan_id, "product_id": product_id, "qty": reserve_qty,
+                "grn_item_id": receipt["grn_item_id"],
+            })
+
+
 def post_stock(conn, h, c):
     sign = c.get("stock", 0)
     if not sign:
         return
-    need = {}
-    batch_need = {}
-    for it in db.all_(conn, "SELECT * FROM txn_item WHERE header_id=:h", h=h["id"]):
-        key = (it["barcode"], it["godown_id"], it["bin_no"] or "")
+    if sign < 0 or h.get("lot_id") or h.get("doc_type") == "grn":
+        lock_stock_reservations(conn)
+    items = db.all_(conn, "SELECT * FROM txn_item WHERE header_id=:h", h=h["id"])
+    for it in items:
         if not it["barcode"] or not it["godown_id"]:
             raise ApiError(f"Line {it['line_no']}: barcode and godown are needed to move stock")
-        factor = D(it.get("factor") or 1)
-        base_qty = D(it["qty"]) * factor
-        need[key] = need.get(key, 0) + base_qty
-        if it.get("batch_no"):
-            bkey = (it["product_id"], it["batch_no"], it["godown_id"])
-            batch_need[bkey] = batch_need.get(bkey, 0) + base_qty
-        db.insert(conn, "stock_ledger", {"header_id": h["id"], "item_id": it["id"], "txn_date": h["voucher_date"],
-                                         "product_id": it["product_id"], "barcode": it["barcode"], "godown_id": it["godown_id"],
-                                         "bin_no": it["bin_no"] or "", "batch_no": it.get("batch_no") or None, "qty": base_qty * sign,
-                                         "txn_qty": D(it["qty"]) * sign, "uom_id": it.get("uom_id"), "factor": factor})
+        it["stock_factor"] = D(it.get("factor") or 1)
+        it["primary_qty"] = D(it["qty"]) * it["stock_factor"]
+
+    lot = None
+    if sign < 0 and h.get("doc_type") == "material_issue" and h.get("lot_id"):
+        lot = db.one(
+            conn,
+            "SELECT l.plan_id, l.status AS lot_status, p.status AS plan_status "
+            "FROM prod_lot l JOIN prod_plan p ON p.id=l.plan_id WHERE l.id=:i FOR UPDATE",
+            i=h["lot_id"],
+        )
+        if not lot or lot["plan_status"] != "Accepted" or lot["lot_status"] != "Open":
+            raise ApiError("Selected LOT must be Open and belong to an Accepted Production Plan", field="lot_id")
+
     if sign < 0:
-        for (bc, gd, bn), q in need.items():
-            if lot_balance(conn, bc, gd, bn) < 0:
-                raise ApiError(f"Not enough stock in barcode {bc} (godown/bin selected). Reduce the quantity.")
-        for (pid, bno, gd), q in batch_need.items():
-            if batch_balance(conn, pid, bno, godown_id=gd) < 0:
-                raise ApiError(f"Not enough stock in Batch '{bno}' (godown selected). Reduce the quantity.")
+        prod_need, reservations = validate_stock_deduction(conn, items, plan_id=lot["plan_id"] if lot else None)
+    if lot:
+        for pid, req_q in prod_need.items():
+            res_rows = reservations[pid]
+            rem = req_q
+            for r in res_rows:
+                if rem <= 0:
+                    break
+                rq = D(r["qty"])
+                take = min(rq, rem)
+                new_q = rq - take
+                db.run(
+                    conn,
+                    "UPDATE stock_reservation SET qty=:q, active=:a WHERE id=:i",
+                    q=new_q, a=1 if new_q > 0 else 0, i=r["id"],
+                )
+                rem -= take
+
+    mat_recd_lot = None
+    if h.get("doc_type") == "material_recd" and h.get("lot_id"):
+        mat_recd_lot = db.one(
+            conn,
+            "SELECT l.id, l.lot_no, l.plan_id, l.product_id, l.planned_qty, l.order_tagged_qty, l.free_stock_qty, "
+            "l.rejected_qty, l.wastage_qty, l.status AS lot_status, p.status AS plan_status "
+            "FROM prod_lot l JOIN prod_plan p ON p.id=l.plan_id WHERE l.id=:i FOR UPDATE",
+            i=h["lot_id"],
+        )
+        if not mat_recd_lot or mat_recd_lot["plan_status"] != "Accepted" or mat_recd_lot["lot_status"] != "Open":
+            raise ApiError("Selected LOT must be Open and belong to an Accepted Production Plan", field="lot_id")
+        prev_q = D(
+            db.scalar(
+                conn,
+                "SELECT COALESCE(SUM(ti.qty * COALESCE(ti.factor, 1.0)), 0) "
+                "FROM txn_item ti JOIN txn_header th ON th.id=ti.header_id "
+                "WHERE th.doc_type='material_recd' AND th.lot_id=:l AND th.approval_status='Approved' AND th.id<>:hid",
+                l=mat_recd_lot["id"], hid=h["id"],
+            )
+        )
+        rcpt_q = D(0)
+        for it in items:
+            if it["product_id"] != mat_recd_lot["product_id"]:
+                raise ApiError(
+                    f"Received product does not match LOT '{mat_recd_lot['lot_no']}' Finished Product",
+                    field="lot_id",
+                )
+            rcpt_q += D(it["primary_qty"])
+        loss_q = D(mat_recd_lot.get("rejected_qty") or 0) + D(mat_recd_lot.get("wastage_qty") or 0)
+        if prev_q + rcpt_q + loss_q > D(mat_recd_lot["planned_qty"]):
+            rem_q = max(D(mat_recd_lot["planned_qty"]) - prev_q - loss_q, D(0))
+            raise ApiError(
+                f"Receipt quantity ({rcpt_q}) exceeds remaining LOT '{mat_recd_lot['lot_no']}' production quantity ({rem_q})",
+                field="lot_id",
+            )
+        running_rcpt = prev_q
+    else:
+        running_rcpt = D(0)
+
+    for it in items:
+        plan_tag_id = mat_recd_lot["plan_id"] if mat_recd_lot else None
+        alloc_tag = None
+        if mat_recd_lot:
+            order_cap = D(mat_recd_lot.get("order_tagged_qty") or 0)
+            # If LOT has order_tagged_qty > 0 and we haven't filled it yet, tag ORDER; otherwise FREE_STOCK
+            alloc_tag = "ORDER" if (order_cap > 0 and running_rcpt < order_cap) else "FREE_STOCK"
+            running_rcpt += D(it["primary_qty"])
+        db.insert(conn, "stock_ledger", {
+            "header_id": h["id"], "item_id": it["id"], "txn_date": h["voucher_date"],
+            "product_id": it["product_id"], "barcode": it["barcode"], "godown_id": it["godown_id"],
+            "bin_no": it["bin_no"] or "", "batch_no": it.get("batch_no"), "qty": it["primary_qty"] * sign,
+            "txn_qty": D(it["qty"]) * sign, "uom_id": it.get("uom_id"), "factor": it["stock_factor"],
+            "plan_id": plan_tag_id, "allocation_tag": alloc_tag,
+        })
+
+    if h.get("doc_type") == "grn":
+        _reserve_grn_materials(conn, h["id"])
+
+    if mat_recd_lot:
+        from controllers.planning_controller import _sync_lot_status
+        _sync_lot_status(conn, mat_recd_lot["id"])
 
 def unpost_stock(conn, h):
+    lock_stock_reservations(conn)
     rows = db.all_(conn, "SELECT barcode,godown_id,bin_no,batch_no,product_id,SUM(qty) q FROM stock_ledger WHERE header_id=:h GROUP BY barcode,godown_id,bin_no,batch_no,product_id", h=h["id"])
+    if h.get("doc_type") == "grn":
+        # Release only this receipt's remaining reservation. The stock check
+        # still protects other reservations and rejects already-used stock.
+        db.run(conn, "DELETE sr FROM stock_reservation sr "
+               "JOIN txn_item ti ON ti.id=sr.grn_item_id WHERE ti.header_id=:h", h=h["id"])
+    validate_stock_deduction(conn, [{**r, "primary_qty": r["q"]} for r in rows if D(r["q"]) > 0])
     db.run(conn, "DELETE FROM stock_ledger WHERE header_id=:h", h=h["id"])
-    for r in rows:
-        if D(r["q"]) > 0:
-            if lot_balance(conn, r["barcode"], r["godown_id"], r["bin_no"]) < 0:
-                raise ApiError(f"Stock from barcode {r['barcode']} has already been used, so this can't be un-approved")
-            if r.get("batch_no") and r.get("product_id") and batch_balance(conn, r["product_id"], r["batch_no"], godown_id=r["godown_id"]) < 0:
-                raise ApiError(f"Stock from Batch '{r['batch_no']}' has already been used, so this can't be un-approved")
+    if rows and h.get("doc_type") == "material_issue" and h.get("lot_id"):
+        lot = db.one(conn, "SELECT id, plan_id FROM prod_lot WHERE id=:i", i=h["lot_id"])
+        if lot:
+            prod_restore = {}
+            for r in rows:
+                if D(r["q"]) < 0 and r.get("product_id"):
+                    pid = r["product_id"]
+                    prod_restore[pid] = prod_restore.get(pid, D(0)) + (-D(r["q"]))
+            for pid, rq in prod_restore.items():
+                res_row = db.one(
+                    conn,
+                    "SELECT id, qty FROM stock_reservation WHERE plan_id=:pl AND product_id=:pr "
+                    "AND grn_item_id IS NULL ORDER BY id LIMIT 1 FOR UPDATE",
+                    pl=lot["plan_id"], pr=pid,
+                )
+                if res_row:
+                    db.run(
+                        conn,
+                        "UPDATE stock_reservation SET qty=qty+:q, active=1 WHERE id=:i",
+                        q=rq, i=res_row["id"],
+                    )
+                else:
+                    db.insert(conn, "stock_reservation", {"plan_id": lot["plan_id"], "product_id": pid, "qty": rq, "active": 1})
+    if rows and h.get("doc_type") == "material_recd" and h.get("lot_id"):
+        from controllers.planning_controller import _sync_lot_status
+        _sync_lot_status(conn, h["lot_id"])
 
 
 # ------------------------------------------------------------------ build / validate / save
+def _validate_material_lot(conn, doc, c, txn_kind, lot_id, *, approving_id=None):
+    if txn_kind == c["general_kind"]:
+        if lot_id is not None:
+            raise ApiError("Use a production transaction type to select a LOT", field="lot_id")
+        return
+
+    if lot_id is None:
+        # Sampling posts its own vouchers. Preserve shared re-approval for linked issues.
+        if doc == "material_issue" and approving_id and db.scalar(
+            conn, "SELECT 1 FROM sample_material_issue WHERE txn_header_id=:h LIMIT 1", h=approving_id
+        ):
+            return
+        raise ApiError("Select a LOT Number for production", field="lot_id")
+
+    lot = db.one(
+        conn,
+        "SELECT l.status AS lot_status, p.status AS plan_status "
+        "FROM prod_lot l JOIN prod_plan p ON p.id=l.plan_id WHERE l.id=:i",
+        i=lot_id,
+    )
+    if not lot or lot["lot_status"] != "Open" or lot["plan_status"] != "Accepted":
+        raise ApiError("Selected LOT must be Open and belong to an Accepted Production Plan", field="lot_id")
+
+
 def _clean_items(conn, doc, c, raw):
     if not raw:
         raise ApiError("Add at least one item line")
@@ -714,13 +980,59 @@ def _validate_pricelist_controls(conn, doc, c, h, items, user_id, txn_type_id):
                         403
                     )
 
+def _req_ids_for_header(conn, hid):
+    return {
+        r["requisition_id"]
+        for r in db.all_(
+            conn,
+            "SELECT DISTINCT ri.requisition_id FROM txn_item ti "
+            "JOIN requisition_item ri ON ri.id=ti.req_item_id WHERE ti.header_id=:h",
+            h=hid,
+        )
+    }
+
+
+def _sync_requisition_statuses(conn, req_ids):
+    for rid in (req_ids or ()):
+        req = db.one(conn, "SELECT id, status, close_mode FROM requisition WHERE id=:i FOR UPDATE", i=rid)
+        if not req or req["status"] == "Cancelled":
+            continue
+        rows = db.all_(
+            conn,
+            "SELECT ri.id, ri.qty, "
+            "COALESCE((SELECT SUM(x.qty * COALESCE(x.factor, 1.0)) "
+            "          FROM txn_item x JOIN txn_header xh ON xh.id=x.header_id "
+            "          WHERE x.req_item_id=ri.id AND xh.approval_status<>'Rejected'), 0) AS ordered "
+            "FROM requisition_item ri WHERE ri.requisition_id=:r",
+            r=rid,
+        )
+        if not rows:
+            continue
+        all_ordered = all(D(r["ordered"]) >= D(r["qty"]) for r in rows)
+        if all_ordered:
+            if req["status"] != "Closed":
+                db.run(conn, "UPDATE requisition SET status='Closed', close_mode='Auto' WHERE id=:i", i=rid)
+        elif req["status"] == "Closed" and req.get("close_mode") == "Auto":
+            db.run(conn, "UPDATE requisition SET status='Open', close_mode=NULL WHERE id=:i", i=rid)
+
+
 def save_voucher(conn, doc, payload, user_id, hid=None, channel="ui"):
     c = cfg(doc)
-    party = db.one(conn, "SELECT id,ledger_type,active FROM m_ledger WHERE id=:i", i=payload.get("party_id"))
-    if not party or not party["active"]:
-        raise ApiError("Pick the party", field="party_id")
-    if party["ledger_type"] not in c["party_types"]:
-        raise ApiError(f"Party must be a {' / '.join(c['party_types']).lower()} ledger", field="party_id")
+    order_type = None
+    if doc == "sales_order":
+        order_type = (payload.get("order_type") or "Customer Order").strip()
+        if order_type not in ("Customer Order", "Own Stock"):
+            raise ApiError("Order Type must be 'Customer Order' or 'Own Stock'", field="order_type")
+
+    own_stock = order_type == "Own Stock"
+    if not own_stock:
+        party = db.one(conn, "SELECT id,ledger_type,active FROM m_ledger WHERE id=:i", i=payload.get("party_id"))
+        if not party or not party["active"]:
+            raise ApiError("Pick the party", field="party_id")
+        if party["ledger_type"] not in c["party_types"]:
+            raise ApiError(f"Party must be a {' / '.join(c['party_types']).lower()} ledger", field="party_id")
+        if doc == "sales_order" and not str(payload.get("ref_doc_no") or "").strip():
+            raise ApiError("Customer PO is required for Customer Order", field="ref_doc_no")
     vdate = str(payload.get("voucher_date") or "")[:10]
     try:
         dt.date.fromisoformat(vdate)
@@ -738,17 +1050,63 @@ def save_voucher(conn, doc, payload, user_id, hid=None, channel="ui"):
     else:
         txn_type_id = payload.get("txn_type_id")
 
+    if own_stock:
+        requested_branch = payload.get("branch_id")
+        if requested_branch not in (None, ""):
+            try:
+                requested_branch = int(str(requested_branch))
+            except ValueError:
+                raise ApiError("Select a valid Branch", field="branch_id")
+            if requested_branch <= 0:
+                raise ApiError("Select a valid Branch", field="branch_id")
+
+        if old:
+            branch = old["branch_id"]
+        else:
+            vno, tt = next_number(conn, txn_type_id, c["kind"])
+            txn_type_id = tt["id"]
+            branch = tt["branch_id"] or requested_branch or db.scalar(
+                conn, "SELECT id FROM m_branch WHERE active=1 ORDER BY id LIMIT 1"
+            )
+        if requested_branch and requested_branch != branch:
+            raise ApiError("Branch must match the voucher's Branch", field="branch_id")
+
+        br = db.one(conn, "SELECT default_party_id FROM m_branch WHERE id=:b", b=branch) if branch else None
+        if not br or not br.get("default_party_id"):
+            raise ApiError("Configure Default Company Party on the voucher's Branch", field="branch_id")
+        party = db.one(conn, "SELECT id,ledger_type,active FROM m_ledger WHERE id=:i", i=br["default_party_id"])
+        if not party or not party["active"]:
+            raise ApiError("The voucher Branch's Default Company Party is missing or inactive", field="branch_id")
+
     h = {"party_id": party["id"], "voucher_date": vdate}
+    if doc == "sales_order":
+        h["order_type"] = order_type
     for k in HEADER_TEXT:
         v = payload.get(k)
         h[k] = v.strip() if isinstance(v, str) and v.strip() else None
     for k in HEADER_INT:
-        h[k] = int(payload[k]) if payload.get(k) else None
+        if k == "lot_id" and c.get("general_kind"):
+            value = payload.get(k)
+            try:
+                h[k] = None if value is None or value == "" else int(str(value))
+            except ValueError:
+                raise ApiError("Select a valid LOT Number", field="lot_id")
+        else:
+            h[k] = int(payload[k]) if payload.get(k) else None
     for k in HEADER_DATE:
         h[k] = str(payload[k])[:10] if payload.get(k) else None
     if c.get("return_of"):
         if not h["ref_voucher_id"]:
             raise ApiError("Select the invoice being returned", field="ref_voucher_id")
+
+    if general_kind := c.get("general_kind"):
+        if old:
+            txn_kind = db.scalar(conn, "SELECT txn_kind FROM m_txn_type WHERE id=:i", i=txn_type_id)
+        else:
+            vno, tt = next_number(conn, txn_type_id, c["kind"], general_kind=general_kind)
+            txn_type_id = tt["id"]
+            txn_kind = tt["txn_kind"]
+        _validate_material_lot(conn, doc, c, txn_kind, h["lot_id"])
 
     items = _clean_items(conn, doc, c, payload.get("items"))
     ledgers = _clean_ledgers(payload.get("ledgers"))
@@ -758,16 +1116,21 @@ def save_voucher(conn, doc, payload, user_id, hid=None, channel="ui"):
     totals = compute(conn, items, ledgers)
     h.update(totals)
 
+    old_req_ids = set()
     if old:
+        if doc == "purchase_order":
+            old_req_ids = _req_ids_for_header(conn, hid)
         db.update(conn, "txn_header", {**h, "approval_status": "Pending", "approver_id": None,
                                        "approver_name": None, "approved_at": None}, "id", hid)
         for t in ("txn_item", "txn_ledger", "txn_terms"):
             db.run(conn, f"DELETE FROM {t} WHERE header_id=:h", h=hid)
     else:
-        vno, tt = next_number(conn, txn_type_id, c["kind"])
-        branch = tt["branch_id"] or payload.get("branch_id") or db.scalar(conn, "SELECT id FROM m_branch WHERE active=1 ORDER BY id LIMIT 1")
-        if not branch:
-            raise ApiError("Create a branch first")
+        if not own_stock:
+            if not general_kind:
+                vno, tt = next_number(conn, txn_type_id, c["kind"])
+            branch = tt["branch_id"] or payload.get("branch_id") or db.scalar(conn, "SELECT id FROM m_branch WHERE active=1 ORDER BY id LIMIT 1")
+            if not branch:
+                raise ApiError("Create a branch first")
         hid = db.insert(conn, "txn_header", {**h, "doc_type": doc, "txn_type_id": txn_type_id, "branch_id": branch,
                                              "voucher_no": vno, "created_by": user_id, "source_channel": channel})
     for it in items:
@@ -778,6 +1141,8 @@ def save_voucher(conn, doc, payload, user_id, hid=None, channel="ui"):
             db.run(conn, "UPDATE txn_item SET barcode=:b WHERE id=:i", b=f"B{it['product_id']:05d}{hid:07d}{it['line_no']:02d}", i=iid)
     for l in ledgers:
         db.insert(conn, "txn_ledger", {**l, "header_id": hid})
+    if doc == "purchase_order":
+        _sync_requisition_statuses(conn, old_req_ids | _req_ids_for_header(conn, hid))
     for kind, key in (("terms", "terms"), ("payment", "payments")):
         n = 0
         for t in payload.get(key) or []:
@@ -798,6 +1163,9 @@ def set_status(conn, doc, hid, action, user):
     if action == "approve":
         if st == "Approved":
             raise ApiError("Already approved")
+        if c.get("general_kind"):
+            txn_kind = db.scalar(conn, "SELECT txn_kind FROM m_txn_type WHERE id=:i", i=h["txn_type_id"])
+            _validate_material_lot(conn, doc, c, txn_kind, h["lot_id"], approving_id=hid)
         db.run(conn, "UPDATE txn_header SET approval_status='Approved', approver_id=:u, approver_name=:n, approved_at=NOW() WHERE id=:i",
                u=user["id"], n=user["full_name"], i=hid)
         post_stock(conn, h, c)
@@ -811,8 +1179,23 @@ def set_status(conn, doc, hid, action, user):
             raise ApiError("Only approved vouchers can be un-approved")
         if used_downstream(conn, hid):
             raise ApiError("Later documents were created from this one, so it can't be un-approved", 409)
-        unpost_stock(conn, h)
+        if c.get("general_kind") and h.get("lot_id"):
+            lot = db.one(
+                conn,
+                "SELECT p.status FROM prod_lot l JOIN prod_plan p ON p.id=l.plan_id WHERE l.id=:i FOR UPDATE",
+                i=h["lot_id"],
+            )
+            if not lot or lot["status"] != "Accepted":
+                raise ApiError("LOT vouchers can only be un-approved under an Accepted Production Plan", 409)
+            if doc == "material_issue" and db.scalar(
+                conn,
+                "SELECT EXISTS(SELECT 1 FROM prod_lot_consumption WHERE issue_header_id=:h) "
+                "OR EXISTS(SELECT 1 FROM prod_lot_return WHERE issue_header_id=:h)",
+                h=hid,
+            ):
+                raise ApiError("A Material Issue with recorded consumption or returns cannot be un-approved", 409)
         db.run(conn, "UPDATE txn_header SET approval_status='Pending', approver_id=NULL, approver_name=NULL, approved_at=NULL WHERE id=:i", i=hid)
+        unpost_stock(conn, h)
 
 
 # ------------------------------------------------------------------ GST helper
@@ -866,6 +1249,11 @@ def list_(doc):
             where.append("(" + " OR ".join(or_conds) + ")")
     if a.get("q"):
         where.append("(h.voucher_no LIKE :q OR pa.name LIKE :q)"); p["q"] = f"%{a['q'].strip()}%"
+    if doc == "sales_order" and a.get("order_type"):
+        ot = a["order_type"].strip()
+        if ot in ("Customer Order", "Own Stock"):
+            where.append("h.order_type = :ot")
+            p["ot"] = ot
     
     # Enforce transaction-type level permissions
     if "*" not in g.user["permissions"]:
@@ -910,8 +1298,9 @@ def preview_number(doc):
         if "*" not in acts and "view" not in acts and "create" not in acts:
             raise ApiError("You don't have permission for this transaction type", 403)
     with db.tx() as conn:
-        no, tt = next_number(conn, tid, cfg(doc)["kind"], commit=False)
-    return jsonify({"voucher_no": no, "branch_id": tt["branch_id"]})
+        c = cfg(doc)
+        no, tt = next_number(conn, tid, c["kind"], commit=False, general_kind=c.get("general_kind"))
+    return jsonify({"voucher_no": no, "branch_id": tt["branch_id"], "txn_kind": tt["txn_kind"]})
 
 
 @require(lambda kw: kw["doc"], "create")
@@ -945,7 +1334,10 @@ def delete_(doc, hid):
             raise ApiError("Voucher not found", 404)
         if h["approval_status"] == "Approved" or used_downstream(conn, hid, strict=True):
             raise ApiError("Approved or referenced vouchers can't be deleted", 409)
+        req_ids = _req_ids_for_header(conn, hid) if doc == "purchase_order" else set()
         db.run(conn, "DELETE FROM txn_header WHERE id=:i", i=hid)
+        if doc == "purchase_order" and req_ids:
+            _sync_requisition_statuses(conn, req_ids)
     return jsonify({"ok": True})
 
 
@@ -954,8 +1346,12 @@ def action_(doc, hid, action):
     if action not in ("approve", "reject", "unapprove"):
         raise ApiError("Unknown action", 404)
     with db.tx() as conn:
+        if doc in ("material_issue", "material_recd", "grn") and action in ("approve", "unapprove"):
+            lock_stock_reservations(conn)
         check_voucher_permission(conn, hid, "approve")
         set_status(conn, doc, hid, action, g.user)
+        if doc == "purchase_order":
+            _sync_requisition_statuses(conn, _req_ids_for_header(conn, hid))
         return jsonify(get_voucher(conn, hid))
 
 

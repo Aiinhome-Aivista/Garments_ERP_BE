@@ -98,6 +98,20 @@ VOUCHERS = {
         cols=["barcode", "batch_no", "godown_id", "bin_no", "product_id", "description", "customer_item_name", "qty",
               "pricelist_id", "rate", "disc_pct", "disc_amt", "net_amount", "gst_rate"],
         source=None, stock=-1, scan=True, return_of="purchase"),
+    "material_issue": dict(
+        label="Material Issue", plural="Material Issues", kind="Material Issue", module="Production", icon="arrow-up",
+        general_kind="General Material Issue",
+        party_label="Jobworker / Dept", party_types=["Jobworker", "General", "Customer", "Supplier"],
+        header=[REMARKS],
+        cols=["barcode", "batch_no", "godown_id", "bin_no", "product_id", "description", "qty", "uom_id", "rate", "net_amount"],
+        source=None, stock=-1, scan=True),
+    "material_recd": dict(
+        label="Material Receipt", plural="Material Receipts", kind="Material Recd", module="Production", icon="arrow-down",
+        general_kind="General Material Receipt",
+        party_label="Jobworker / Dept", party_types=["Jobworker", "General", "Customer", "Supplier"],
+        header=[REMARKS],
+        cols=["barcode", "batch_no", "godown_id", "bin_no", "product_id", "description", "qty", "uom_id", "rate", "net_amount"],
+        source=None, stock=1, auto_barcode=True),
 }
 
 RATE_IN = ["percent", "value"]
