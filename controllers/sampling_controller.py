@@ -270,8 +270,14 @@ def issue_materials(sid):
             barcode = (r.get("barcode") or "").strip() or None
             bin_no = (r.get("bin_no") or "").strip() or ""
 
+            on_hand_all = D(db.scalar(conn, "SELECT COALESCE(SUM(qty), 0) FROM stock_ledger WHERE product_id = :p", p=mid))
+            reserved_all = D(db.scalar(conn, "SELECT COALESCE(SUM(qty), 0) FROM stock_reservation WHERE product_id = :p AND active = 1", p=mid))
+            free_stock = max(on_hand_all - reserved_all, D(0))
+
             if barcode:
                 bal = lot_balance(conn, barcode, gid, bin_no)
+                if reserved_all > 0 and free_stock < need_primary and free_stock <= bal:
+                    raise ApiError(f"Insufficient stock after protecting Production Plan reservations ({prod['item_name']}, Available: {free_stock}, Requested: {need_primary})")
                 if bal < need_primary:
                     raise ApiError(f"Line {idx}: Insufficient stock for '{prod['item_name']}' (Available: {bal}, Requested: {need_primary})")
                 if batch_no and batch_balance(conn, mid, batch_no, godown_id=gid) < need_primary:
@@ -295,6 +301,8 @@ def issue_materials(sid):
                 q_lots += " GROUP BY barcode, bin_no, batch_no HAVING SUM(qty) > 0 ORDER BY MIN(txn_date), MIN(id)"
                 lots = db.all_(conn, q_lots, **lparams)
                 total_avail = sum(D(l["bal"]) for l in lots)
+                if reserved_all > 0 and free_stock < need_primary and free_stock <= total_avail:
+                    raise ApiError(f"Insufficient stock after protecting Production Plan reservations ({prod['item_name']}, Available: {free_stock}, Requested: {need_primary})")
                 if total_avail < need_primary:
                     raise ApiError(f"Line {idx}: Insufficient stock for '{prod['item_name']}' in selected godown (Available: {total_avail}, Requested: {need_primary})")
 
